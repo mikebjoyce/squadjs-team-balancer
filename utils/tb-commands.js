@@ -51,7 +51,38 @@ import { DiscordHelpers } from './tb-discord-helpers.js';
 import { TBDiagnostics } from './tb-diagnostics.js';
 
 // Whitelist for !scramble arguments. Anything else is a typo, not an alias.
-export const SCRAMBLE_ARGS = ['now', 'dry', 'matchend', 'cancel', 'confirm'];
+const SCRAMBLE_ARGS = ['now', 'dry', 'matchend', 'cancel', 'confirm'];
+const SCRAMBLE_USAGE = '!scramble [now|dry|matchend [seconds]|cancel|confirm]';
+
+// Range for the "matchend <seconds>" override. The floor matches seedScrambleAnnouncementDelay (the
+// announcement still has to reach players); the ceiling only catches typos like "500".
+const MATCHEND_DELAY_MIN = 3;
+const MATCHEND_DELAY_MAX = 120;
+
+/**
+ * Validates !scramble arguments for the in-game and Discord handlers. A number is only accepted
+ * directly after "matchend", so "!scramble 5" stays an error instead of a live mid-round scramble.
+ * @param {string[]} args Lowercased arguments.
+ * @returns {{ error: string|null, delaySeconds: number|null }} delaySeconds is null without an override.
+ */
+export function parseScrambleArgs(args) {
+  const delayIndex = args.indexOf('matchend') + 1;
+  const hasDelay = delayIndex > 0 && /^\d+$/.test(args[delayIndex] ?? '');
+  const badArg = args.find((a, i) => !SCRAMBLE_ARGS.includes(a) && !(hasDelay && i === delayIndex));
+  if (badArg) return { error: `Unknown argument "${badArg}". Usage: ${SCRAMBLE_USAGE}`, delaySeconds: null };
+  // "confirm" runs the stored command. Anything typed next to it would be dropped silently, so
+  // "confirm matchend 30" on a pending bare "!scramble" would scramble mid-round.
+  if (args.includes('confirm') && args.length > 1) {
+    return { error: 'Use "!scramble confirm" on its own. To confirm something else, enter that command first.', delaySeconds: null };
+  }
+  if (!hasDelay) return { error: null, delaySeconds: null };
+
+  const delaySeconds = Number(args[delayIndex]);
+  if (delaySeconds < MATCHEND_DELAY_MIN || delaySeconds > MATCHEND_DELAY_MAX) {
+    return { error: `The matchend delay must be between ${MATCHEND_DELAY_MIN} and ${MATCHEND_DELAY_MAX} seconds.`, delaySeconds: null };
+  }
+  return { error: null, delaySeconds };
+}
 
 const CommandHandlers = {
   register(tb) {
@@ -449,7 +480,7 @@ const CommandHandlers = {
           default: {
             return await this.respond(
               player,
-              'Invalid command. Usage: !teambalancer [status|diag|on|off|help] or !scramble [now|dry|matchend|cancel]'
+              'Invalid command. Usage: !teambalancer [status|diag|on|off|help] or !scramble [now|dry|matchend [seconds]|cancel]'
             );
           }
         }
@@ -477,10 +508,8 @@ const CommandHandlers = {
 
       // Reject typos BEFORE touching scrambleConfirmation: an unknown arg used to fall through to the
       // bare-"!scramble" path (live mid-round countdown) and overwrite a pending "matchend" confirmation.
-      const badArg = args.find((a) => !SCRAMBLE_ARGS.includes(a));
-      if (badArg) {
-        return await this.respond(player, `Unknown argument "${badArg}". Usage: !scramble [${SCRAMBLE_ARGS.join('|')}]`);
-      }
+      const { error } = parseScrambleArgs(args);
+      if (error) return await this.respond(player, error);
 
       const isConfirm = args.includes('confirm');
 
@@ -501,6 +530,9 @@ const CommandHandlers = {
       const hasDry = args.includes('dry');
       const isCancel = args.includes('cancel');
       const hasMatchEnd = args.includes('matchend');
+      // Parsed after the confirm swap above, so "confirm" picks up the delay of the original command.
+      const { delaySeconds } = parseScrambleArgs(args);
+      const matchEndDelay = delaySeconds ?? this.options.scrambleAnnouncementDelay;
 
       try {
         // Handle cancel subcommand
@@ -548,7 +580,7 @@ const CommandHandlers = {
         // Require confirmation for live scrambles
         if (this.options.requireScrambleConfirmation && !hasDry && !isConfirm) {
           this.scrambleConfirmation = { timestamp: Date.now(), args: args };
-          const type = hasMatchEnd ? 'end-of-round' : hasNow ? 'IMMEDIATE' : 'scheduled';
+          const type = hasMatchEnd ? `end-of-round (${matchEndDelay}s after round end)` : hasNow ? 'IMMEDIATE' : 'scheduled';
           const timeoutSec = this.options.scrambleConfirmationTimeout || 60;
           return await this.respond(player, `Please confirm ${type} scramble by typing "!scramble confirm" within ${timeoutSec} seconds.`);
         }
@@ -559,8 +591,8 @@ const CommandHandlers = {
           if (this._scrambleOnRoundEnd) {
             return await this.respond(player, 'A scramble is already scheduled for the end of this round. Use "!scramble cancel" to abort.');
           }
-          await this._setScrambleArm({ steamID, name: adminName });
-          const responseMsg = 'Scramble scheduled for the END of this round. Use "!scramble cancel" to abort.';
+          await this._setScrambleArm({ steamID, name: adminName, delaySeconds });
+          const responseMsg = `Scramble scheduled for ${matchEndDelay}s after the END of this round. Use "!scramble cancel" to abort.`;
           Logger.verbose('TeamBalancer', 2, `[TeamBalancer] ${adminName} scheduled an end-of-round scramble`);
           if (this.discordChannel) {
             const embed = {

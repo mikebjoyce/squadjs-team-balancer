@@ -83,7 +83,8 @@
  *
  *   !scramble                      → Manually trigger scramble with countdown (mid-round).
  *   !scramble now                  → Immediate scramble (no countdown, mid-round).
- *   !scramble matchend             → Trigger scramble at the end of the current round.
+ *   !scramble matchend [seconds]   → Trigger scramble at the end of the current round. Optional: delay after round end
+ *                                    (3-120), overrides scrambleAnnouncementDelay for this one scramble.
  *   !scramble dry                  → Dry-run scramble (simulation only).
  *   !scramble confirm              → Confirm a pending scramble request.
  *   !scramble cancel               → Cancel a pending or scheduled scramble.
@@ -225,7 +226,7 @@ import { DiscordHelpers } from '../utils/tb-discord-helpers.js';
 import Scrambler from '../utils/tb-scrambler.js';
 import { extractClanGroups } from '../utils/tb-clan-grouping.js';
 import SwapExecutor from '../utils/tb-swap-executor.js';
-import CommandHandlers, { SCRAMBLE_ARGS } from '../utils/tb-commands.js';
+import CommandHandlers, { parseScrambleArgs } from '../utils/tb-commands.js';
 import TBDatabase from '../utils/tb-database.js';
 import Logger from '../../core/logger.js';
 import { TBDiagnostics } from '../utils/tb-diagnostics.js';
@@ -545,9 +546,10 @@ export default class TeamBalancer extends BasePlugin {
   }
 
   // Single funnel for arming/disarming the "!scramble matchend" state: updates the in-memory
-  // flags AND persists to the DB so the arm survives a restart. Pass the { steamID, name } of the
-  // arming admin to arm, or null to disarm. Persistence is best-effort (a DB failure is logged,
-  // not thrown) so the in-memory behaviour is never blocked by the database.
+  // flags AND persists to the DB so the arm survives a restart. Pass { steamID, name, delaySeconds }
+  // to arm (delaySeconds: one-time delay override or null), or null to disarm. Persistence is
+  // best-effort (a DB failure is logged, not thrown) so the in-memory behaviour is never blocked
+  // by the database.
   async _setScrambleArm(armedBy) {
     if (armedBy) {
       // Stamp the arm with the current round's start time. onRoundEnded uses it to detect an arm that
@@ -1142,7 +1144,7 @@ export default class TeamBalancer extends BasePlugin {
               '`!teambalancer clear` - Clear the round reports log file' },
             { name: 'Scramble Commands', value: '`!scramble` - Trigger scramble (with countdown, mid-round)\n' +
               '`!scramble now` - Trigger immediate scramble (mid-round)\n' +
-              '`!scramble matchend` - Trigger scramble at the end of the current round\n' +
+              '`!scramble matchend [seconds]` - Trigger scramble at the end of the current round (optional: delay after round end)\n' +
               '`!scramble dry` - Run simulation (dry run)\n' +
               '`!scramble cancel` - Cancel a pending or scheduled scramble' }
           ]
@@ -1151,7 +1153,7 @@ export default class TeamBalancer extends BasePlugin {
         break;
       }
       default:
-        await message.reply('Invalid command. Use: `status`, `diag`, `on`, `off`, `export`, `clear`, `help` or `!scramble <now|dry|matchend|cancel>`.');
+        await message.reply('Invalid command. Use: `status`, `diag`, `on`, `off`, `export`, `clear`, `help` or `!scramble <now|dry|matchend [seconds]|cancel>`.');
     }
   }
 
@@ -1183,9 +1185,10 @@ export default class TeamBalancer extends BasePlugin {
 
     // Reject typos BEFORE touching scrambleConfirmation: an unknown arg used to fall through to the
     // bare-"!scramble" path (live mid-round countdown) and overwrite a pending "matchend" confirmation.
-    const badArg = args.find((a) => !SCRAMBLE_ARGS.includes(a));
-    if (badArg) {
-      await message.reply(`⚠️ Unknown argument \`${badArg}\`. Usage: \`!scramble [${SCRAMBLE_ARGS.join('|')}]\``);
+    const { error } = parseScrambleArgs(args);
+    if (error) {
+      // The error echoes user input, which must not ping anyone (@everyone).
+      await message.reply({ content: `⚠️ ${error}`, allowedMentions: { parse: [] } });
       return;
     }
 
@@ -1210,6 +1213,9 @@ export default class TeamBalancer extends BasePlugin {
     const hasDry = args.includes('dry');
     const isCancel = args.includes('cancel');
     const hasMatchEnd = args.includes('matchend');
+    // Parsed after the confirm swap above, so "confirm" picks up the delay of the original command.
+    const { delaySeconds } = parseScrambleArgs(args);
+    const matchEndDelay = delaySeconds ?? this.options.scrambleAnnouncementDelay;
 
     if (isCancel) {
       this.scrambleConfirmation = null;
@@ -1235,7 +1241,7 @@ export default class TeamBalancer extends BasePlugin {
 
       if (this.options.requireScrambleConfirmation && !hasDry && !isConfirm) {
         this.scrambleConfirmation = { timestamp: Date.now(), args: args };
-        const type = hasMatchEnd ? 'end-of-round' : hasNow ? 'IMMEDIATE' : 'scheduled';
+        const type = hasMatchEnd ? `end-of-round (${matchEndDelay}s after round end)` : hasNow ? 'IMMEDIATE' : 'scheduled';
         const timeoutSec = this.options.scrambleConfirmationTimeout || 60;
         await message.reply(`⚠️ Please confirm ${type} scramble by typing \`!scramble confirm\` within ${timeoutSec} seconds.`);
         return;
@@ -1247,8 +1253,8 @@ export default class TeamBalancer extends BasePlugin {
           await message.reply('⚠️ A scramble is already scheduled for the end of this round. Use `!scramble cancel` to abort.');
           return;
         }
-        await this._setScrambleArm({ steamID: null, name: message.author?.username || 'Discord admin' });
-        await message.reply('🕒 Scramble scheduled for the END of this round. Use `!scramble cancel` to abort.');
+        await this._setScrambleArm({ steamID: null, name: message.author?.username || 'Discord admin', delaySeconds });
+        await message.reply(`🕒 Scramble scheduled for ${matchEndDelay}s after the END of this round. Use \`!scramble cancel\` to abort.`);
         return;
       }
 
@@ -1498,14 +1504,16 @@ export default class TeamBalancer extends BasePlugin {
           // Only attribute the scramble to this path when it actually initiates one.
           roundReport.scrambled = true;
           roundReport.scrambleCondition = 'Manual Match End';
-          const msg = `${this.RconMessages.prefix} ${this.formatMessage(this.RconMessages.matchEndScrambleAnnouncement, { delay: this.options.scrambleAnnouncementDelay })}`;
+          // Bound once so the announcement and the countdown can never disagree.
+          const delay = armedBy?.delaySeconds ?? this.options.scrambleAnnouncementDelay;
+          const msg = `${this.RconMessages.prefix} ${this.formatMessage(this.RconMessages.matchEndScrambleAnnouncement, { delay })}`;
           try {
             await this.server.rcon.broadcast(msg);
           } catch (err) {
             Logger.verbose('TeamBalancer', 1, `Failed to broadcast match-end scramble announcement: ${err.message}`);
           }
           this.mirrorRconToDiscord(msg, 'warning');
-          this.initiateScramble(false, false).catch(err =>
+          this.initiateScramble(false, false, null, null, delay).catch(err =>
             Logger.verbose('TeamBalancer', 1, `[initiateScramble] Unhandled error: ${err.message}`)
           );
         } else {

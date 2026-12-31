@@ -241,7 +241,8 @@ Admin Commands:
 
 !scramble                      → Manually trigger scramble with countdown (mid-round).
 !scramble now                  → Immediate scramble (no countdown, mid-round).
-!scramble matchend             → Trigger scramble at the end of the current round.
+!scramble matchend [seconds]   → Trigger scramble at the end of the current round. Optional: delay after round end
+                                 (3-120), overrides scrambleAnnouncementDelay for this one scramble.
 !scramble dry                  → Dry-run scramble (simulation only).
 !scramble confirm              → Confirm a pending scramble request.
 !scramble cancel               → Cancel a pending or scheduled scramble.
