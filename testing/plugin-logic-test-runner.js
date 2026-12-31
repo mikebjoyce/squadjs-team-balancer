@@ -412,6 +412,76 @@ async function runPluginLogicTests() {
   tb.options.requireScrambleConfirmation = true;
   delete mockServer.matchStartTime;
 
+  // "!scramble matchend <seconds>": one-time override of scrambleAnnouncementDelay for this round end.
+  tb.options.requireScrambleConfirmation = true;
+  tb.scrambleConfirmation = null;
+  const delayConfirm = await tb.onScrambleCommand({ ...admin, message: 'matchend 5' });
+  assert(/5s after round end/.test(delayConfirm || ''), 'matchend delay: the confirmation prompt quotes the override.');
+  for (const [bad, expected] of [
+    ['matchend 2', /between 3 and 120/],
+    ['matchend 121', /between 3 and 120/],
+    ['matchend -5', /Unknown argument/],
+    ['matchend 5.5', /Unknown argument/],
+    ['matchend abc', /Unknown argument/],
+    ['matchend 5 10', /Unknown argument "10"/],
+    ['5', /Unknown argument "5"/],
+    ['now 5', /Unknown argument "5"/],
+  ]) {
+    const reply = await tb.onScrambleCommand({ ...admin, message: bad });
+    assert(expected.test(reply || ''), `matchend delay: "${bad}" is rejected.`);
+  }
+  assert(tb._scrambleOnRoundEnd === false && tb._scramblePending === false, 'matchend delay: rejected input arms and starts nothing.');
+  await tb.onScrambleCommand({ ...admin, message: 'confirm' });
+  assert(tb._scrambleOnRoundEndBy?.delaySeconds === 5, 'matchend delay: the override survives rejected input and the confirmation step.');
+  assert(tb.db._parseArm(mockDbState.scrambleOnRoundEndBy)?.delaySeconds === 5, 'matchend delay: the override is persisted with the arm (survives restart).');
+
+  // Announcement and countdown must both run on the override, and the next arm must not inherit it.
+  tb.options.requireScrambleConfirmation = false;
+  const realInitiateScramble = tb.initiateScramble;
+  let passedDelay;
+  tb.initiateScramble = async (...callArgs) => { passedDelay = callArgs[4]; return true; };
+  const endRound = () => tb.onRoundEnded({ winner: { team: 1, tickets: 50 }, loser: { tickets: 0 } });
+  capturedBroadcasts.length = 0;
+  await endRound();
+  assert(!!capturedBroadcasts.find((m) => m.includes('Match-end scramble in 5s')), 'matchend delay: the round-end announcement quotes the override.');
+  assert(passedDelay === 5, 'matchend delay: the countdown runs on the override.');
+  await tb.onScrambleCommand({ ...admin, message: 'matchend' });
+  capturedBroadcasts.length = 0;
+  await endRound();
+  assert(!!capturedBroadcasts.find((m) => m.includes('Match-end scramble in 10s')), 'matchend delay: without a number the configured delay is announced again.');
+  assert(passedDelay === 10, 'matchend delay: without a number the countdown runs on the configured delay again.');
+  tb.initiateScramble = realInitiateScramble;
+
+  // "confirm" runs the STORED command, so extra arguments next to it must be rejected, not dropped:
+  // "confirm matchend 30" on a pending bare "!scramble" would otherwise scramble mid-round.
+  tb.options.requireScrambleConfirmation = true;
+  await tb.onScrambleCommand({ ...admin, message: '' });
+  const mixedConfirm = await tb.onScrambleCommand({ ...admin, message: 'confirm matchend 30' });
+  assert(/on its own/.test(mixedConfirm || ''), 'confirm: extra arguments are rejected.');
+  assert(tb._scramblePending === false && tb._scrambleOnRoundEnd === false, 'confirm: extra arguments start and arm nothing.');
+  assert(tb.scrambleConfirmation?.args?.length === 0, 'confirm: the pending confirmation survives the rejected input.');
+  await tb.onScrambleCommand({ ...admin, message: 'cancel' });
+
+  // Same syntax through the Discord handler.
+  const discordReplies = [];
+  const discordScramble = (content) => tb.handleDiscordScrambleCommand({ content, author: { username: 'DiscordAdmin' }, reply: async (m) => discordReplies.push(m) });
+  tb.options.requireScrambleConfirmation = true;
+  await discordScramble('!scramble matchend 7');
+  await discordScramble('!scramble matchend 500');
+  assert(/between 3 and 120/.test(discordReplies.at(-1).content), 'matchend delay (Discord): out-of-range value is rejected.');
+  await discordScramble('!scramble confirm');
+  assert(tb._scrambleOnRoundEndBy?.delaySeconds === 7, 'matchend delay (Discord): the override is armed after confirming.');
+  assert(/7s after/.test(discordReplies.at(-1)), 'matchend delay (Discord): the reply quotes the override.');
+  await discordScramble('!scramble cancel');
+  await discordScramble('!scramble');
+  await discordScramble('!scramble confirm matchend 30');
+  assert(/on its own/.test(discordReplies.at(-1).content), 'confirm (Discord): extra arguments are rejected.');
+  assert(tb._scramblePending === false && tb._scrambleOnRoundEnd === false, 'confirm (Discord): extra arguments start and arm nothing.');
+  await discordScramble('!scramble cancel');
+  // The error echoes user input, so the reply must have every mention disabled.
+  await discordScramble('!scramble x"@everyone"x');
+  assert(discordReplies.at(-1).allowedMentions?.parse?.length === 0, 'typo (Discord): the echoed input cannot ping anyone.');
+
   // --- Phase 3.6: NEW_GAME discards a pending scramble countdown ---
   console.log('\n[Phase 3.6: NEW_GAME discards a pending countdown]');
 
